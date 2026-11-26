@@ -1,12 +1,14 @@
 """transcribe-worker -- drain a remote job queue with `transcribe`, for a machine that sleeps a lot.
 
-The queue lives on an always-on box; this machine (where the GPU is) polls it while awake. launchd runs
-`transcribe-worker` every minute: claim a job, transcribe it, report the result, repeat until the queue is empty,
-exit. A Mac that is asleep simply doesn't poll; jobs wait and start on wake.
+The queue lives on an always-on box; this machine (where the GPU is) polls it while awake. launchd keeps
+`transcribe-worker loop` running (RunAtLoad + KeepAlive: back after login, reboot or a crash): one cheap claim every
+POLL seconds, and when there is a job, transcribe it, report the result, claim again. A Mac that is asleep simply
+doesn't poll; jobs wait and start on wake. The first claim after the process starts says `restart`, so the queue puts
+back a job this machine was cut off in the middle of (reboot, crash) and it starts over; the queue caps the retries.
 
 The queue is any command that speaks this protocol (JSON on stdin, JSON on stdout):
 
-    $TRANSCRIBE_QUEUE claim       {"worker": "<host>"}            -> {"id", "link", "title"} or null
+    $TRANSCRIBE_QUEUE claim       {"worker": "<host>", "restart"}  -> {"id", "link", "title"} or null
     $TRANSCRIBE_QUEUE heartbeat   {"id"}                          (every few minutes while working)
     $TRANSCRIBE_QUEUE done        {"id", "files", "drive_url", "title", "audio_seconds", "took_seconds"}
     $TRANSCRIBE_QUEUE fail        {"id", "error"}
@@ -14,8 +16,9 @@ The queue is any command that speaks this protocol (JSON on stdin, JSON on stdou
 e.g. TRANSCRIBE_QUEUE="ssh my-server python3 queue.py" in ~/.config/transcribe/env (nothing private in this repo).
 Notifications, if any, are the queue's business.
 
-    transcribe-worker              one round (what launchd runs)
-    transcribe-worker install      write + load the launchd agent (every 60 s, and at login)
+    transcribe-worker              one round: drain the queue, exit
+    transcribe-worker loop         poll forever (what launchd runs)
+    transcribe-worker install      write + load the launchd agent (KeepAlive, at login)
     transcribe-worker uninstall
 """
 
@@ -43,6 +46,7 @@ PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 LOG = Path.home() / "Library" / "Logs" / "transcribe-worker.log"
 LOCK = Path.home() / ".cache" / "transcribe-worker.lock"
 HEARTBEAT = 300
+POLL = 60
 
 
 def log(msg: str) -> None:
@@ -119,29 +123,51 @@ def run_job(job: dict) -> None:
             log(f"job {job['id']}: failed (exit {rc})")
 
 
-def once() -> int:
+def _drain(restart: bool) -> bool:
+    """Claim and run jobs until the queue is empty. -> whether the queue answered at all."""
+    while True:
+        try:
+            job = queue("claim", {"worker": socket.gethostname(), "restart": restart}, timeout=30)
+        except (RuntimeError, subprocess.TimeoutExpired) as e:  # offline / just woke up: next poll
+            log(f"claim: {e}")
+            return False
+        restart = False
+        if not job:
+            return True
+        try:
+            run_job(job)
+        except Exception as e:
+            log(f"job {job['id']}: worker error {e}")
+            try:
+                queue("fail", {"id": job["id"], "error": f"worker error: {e}"})
+            except Exception:
+                pass
+
+
+def _locked(fn):
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     with open(LOCK, "w") as lk:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return 0  # another round is still working
+            log("another worker is running")
+            return 0
+        return fn()
+
+
+def loop() -> int:
+    def run():
+        log("worker started")
+        restart = True
         while True:
-            try:
-                job = queue("claim", {"worker": socket.gethostname()}, timeout=30)
-            except (RuntimeError, subprocess.TimeoutExpired) as e:  # offline / just woke up: next minute
-                log(f"claim: {e}")
-                return 0
-            if not job:
-                return 0
-            try:
-                run_job(job)
-            except Exception as e:
-                log(f"job {job['id']}: worker error {e}")
-                try:
-                    queue("fail", {"id": job["id"], "error": f"worker error: {e}"})
-                except Exception:
-                    pass
+            if _drain(restart):
+                restart = False  # only once the queue has actually heard the restart
+            time.sleep(POLL)
+    return _locked(run)
+
+
+def once() -> int:
+    return _locked(lambda: (_drain(True), 0)[1])
 
 
 def install() -> int:
@@ -151,7 +177,8 @@ def install() -> int:
     path = ":".join([str(Path(sys.executable).parent), str(Path.home() / ".local/bin"),
                      "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
     PLIST.write_bytes(plistlib.dumps({
-        "Label": LABEL, "ProgramArguments": [str(exe)], "StartInterval": 60, "RunAtLoad": True,
+        "Label": LABEL, "ProgramArguments": [str(exe), "loop"], "RunAtLoad": True, "KeepAlive": True,
+        "ThrottleInterval": 30,
         "StandardOutPath": str(LOG), "StandardErrorPath": str(LOG),
         "EnvironmentVariables": {"PATH": path, "PYTHONUNBUFFERED": "1"},
     }))
@@ -172,7 +199,7 @@ def uninstall() -> int:
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     cmd = args[0] if args else "run"
-    return {"run": once, "install": install, "uninstall": uninstall}.get(cmd, lambda: print(__doc__) or 2)()
+    return {"run": once, "loop": loop, "install": install, "uninstall": uninstall}.get(cmd, lambda: print(__doc__) or 2)()
 
 
 if __name__ == "__main__":
