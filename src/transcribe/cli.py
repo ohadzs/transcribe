@@ -14,6 +14,22 @@ from pathlib import Path
 
 from . import engine, sources
 
+
+def _load_env_file(path: Path = Path.home() / ".config" / "transcribe" / "env") -> None:
+    """KEY=VALUE lines from ~/.config/transcribe/env, as defaults under the real environment (local settings
+    such as TRANSCRIBE_PANOPTO_COOKIES stay out of the repo and out of shell profiles)."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        k, sep, v = line.strip().partition("=")
+        if sep and k and not k.startswith("#"):
+            os.environ.setdefault(k.strip(), os.path.expandvars(v.strip().strip('"').strip("'")))
+
+
+_load_env_file()
+
 DEFAULT_OUT = Path.home() / "Documents" / "Transcripts"
 # rclone destination for transcripts (default mode); set TRANSCRIBE_REMOTE to change it.
 REMOTE = os.environ.get("TRANSCRIBE_REMOTE", "gdrive:Transcripts")
@@ -136,6 +152,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="YouTube: take the video's own captions (manual, else auto-generated) instead of "
                         "transcribing -- seconds instead of minutes, but no speaker labels")
     p.add_argument("--num-speakers", type=int, metavar="N", help="how many speakers there are, if known")
+    p.add_argument("--cookies", metavar="FILE", help="Netscape cookies file for yt-dlp (a site behind a login)")
+    p.add_argument("--report", type=Path, metavar="FILE",
+                   help="also write the result as JSON (title, files, uploaded, seconds) -- for scripts")
     p.set_defaults(speakers=True)
     a = p.parse_args(argv)
     if a.num_speakers == 1:
@@ -147,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="transcribe-") as tmp:
         try:
-            src = sources.resolve(a.source, Path(tmp), a.lang.lower() if a.captions else None)
+            src = sources.resolve(a.source, Path(tmp), a.lang.lower() if a.captions else None, a.cookies)
         except sources.SourceError as e:
             print(f"\nError: {e}", file=sys.stderr)
             return 2
@@ -175,6 +194,11 @@ def main(argv: list[str] | None = None) -> int:
     txt, stamped = write_outputs(segs, a.title or src.title, a.out or DEFAULT_OUT, lang)
     speed = f" ({dur / took:.1f}x real time)" if took and dur else ""
     where = None if a.local or a.out else upload((txt, stamped), REMOTE)
+    if a.report:
+        import json
+        a.report.write_text(json.dumps({"title": a.title or src.title, "lang": lang, "audio_seconds": round(dur),
+                                        "took_seconds": round(took), "uploaded": bool(where),
+                                        "files": [str(x) for x in (where or (txt, stamped))]}, ensure_ascii=False))
     print(f"\nDone in {ts(took)}{speed}.")
     print("".join(f"  {x}\n" for x in (where or (txt, stamped))), end="")
     return 0

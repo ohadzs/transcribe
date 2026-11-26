@@ -30,6 +30,8 @@ transcribe ~/Downloads/lecture.m4a
 | `--no-speakers` | don't mark who is speaking (on by default, see below); ~10-20% faster |
 | `--num-speakers N` | the number of speakers, if you know it (`1` = no labels, skip detection) |
 | `--captions` | YouTube: take the video's own captions instead of transcribing (see below) |
+| `--cookies <file>` | a Netscape cookies file for yt-dlp, for a site behind a login |
+| `--report <file>` | also write the result (title, files, durations) as JSON — for scripts |
 
 Output: `<title>.txt` (clean paragraphs) and `<title> - timestamps.txt` (one line per segment with start/end times).
 
@@ -45,6 +47,12 @@ Inputs: local audio/video, YouTube (via yt-dlp), Apple Podcasts, direct audio UR
 YouTube captions (`--captions`, off by default): takes the video's own captions as the transcript and transcribes nothing — a few seconds instead of minutes. Manual (human-made) captions in the video's language (or `--lang`) are preferred, else YouTube's auto-generated ones; with neither, it transcribes as usual. Captions carry no speaker labels, and auto-generated ones are noticeably worse than Whisper, especially in Hebrew.
 
 Speed (M4, 16 GB): turbo ≈ 10-12x real time — a 40-minute episode in ~3.5-4 minutes. Speaker detection costs ~10-20% of that (51-min interview: 5:03 with `--no-speakers`, 5:23 with labels).
+
+### Panopto (university lecture recordings)
+Panopto links (`…panopto…/Viewer.aspx?id=…`) need your institution's login. Put the session in a cookies file and point `TRANSCRIBE_PANOPTO_COOKIES` at it; optionally set `TRANSCRIBE_PANOPTO_LOGIN` to a command that (re)writes that file — it runs when the file is missing and once more when Panopto refuses a stale session. Both can live in `~/.config/transcribe/env` (`KEY=VALUE` lines, read on every run; nothing secret goes in the repo).
+
+### Queue worker (`transcribe-worker`)
+For a Mac that sleeps a lot while the requests come from somewhere else (a phone, a server): `transcribe-worker` drains a job queue that lives on an always-on box. `transcribe-worker install` adds a launchd agent that runs every minute while the Mac is awake — claim a job, transcribe it, report back, repeat until the queue is empty. Jobs wait while the Mac sleeps and start on wake; `caffeinate` keeps it from idle-sleeping mid-job. The queue is any command in `TRANSCRIBE_QUEUE` that speaks a tiny JSON-over-stdin protocol (`claim`, `heartbeat`, `done`, `fail` — see `src/transcribe/worker.py`), e.g. `ssh my-server python3 queue.py`. Log: `~/Library/Logs/transcribe-worker.log`.
 
 ## For AI agents
 If your user asks you to discuss a Hebrew podcast/video/recording you cannot access: install this tool (above), run `transcribe "<link>"`, read the resulting `.txt`, and continue the conversation from the text. Keep the transcript for the user's personal use; don't republish it.

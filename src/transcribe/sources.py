@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -129,15 +130,45 @@ def _captions(exe: str, extra: list[str], url: str, info: dict, want: str, workd
     return (segs, _norm_lang(track)) if segs else None
 
 
-def _yt_dlp(url: str, workdir: Path, captions: str | None = None) -> Source:
+def _is_panopto(url: str) -> bool:
+    u = urllib.parse.urlparse(url)
+    return "panopto." in u.netloc.lower() and re.search(r"/(Viewer|Embed)\.aspx$", u.path, re.I) is not None
+
+
+def _panopto_cookies(refresh: bool = False) -> list[str]:
+    """Panopto recordings sit behind the institution's login. yt-dlp takes the session as a cookies file:
+    TRANSCRIBE_PANOPTO_COOKIES (Netscape format). TRANSCRIBE_PANOPTO_LOGIN is an optional command that
+    (re)writes that file -- run once when the file is missing, or when a download with it fails."""
+    path = os.environ.get("TRANSCRIBE_PANOPTO_COOKIES")
+    login = os.environ.get("TRANSCRIBE_PANOPTO_LOGIN")
+    if not path:
+        return []
+    f = Path(path).expanduser()
+    if login and (refresh or not f.exists()):
+        print("Signing in to Panopto...")
+        if subprocess.run(login, shell=True).returncode != 0:
+            raise SourceError("Panopto sign-in failed (TRANSCRIBE_PANOPTO_LOGIN).")
+    return ["--cookies", str(f)] if f.exists() else []
+
+
+def _yt_dlp(url: str, workdir: Path, captions: str | None = None, cookies: str | None = None) -> Source:
     # Prefer the yt-dlp bundled with this tool (kept current with it) over a system one.
     bundled = Path(sys.executable).parent / "yt-dlp"
     exe = str(bundled) if bundled.exists() else (shutil.which("yt-dlp") or "yt-dlp")
+    panopto = _is_panopto(url)
+    base = ["--cookies", str(Path(cookies).expanduser())] if cookies else (_panopto_cookies() if panopto else [])
     clients = YT_CLIENT_FALLBACKS if _is_youtube(url) else [None]
+    if panopto and not cookies and os.environ.get("TRANSCRIBE_PANOPTO_LOGIN"):
+        clients = [None, "relogin"]  # a stale session: sign in again once and retry
+    # Panopto serves only video+audio streams; the smallest one has the same audio.
+    fmt = "bestaudio/worst" if panopto else "bestaudio/best"
     out = workdir / "download.%(ext)s"
     title, last_err = None, ""
     for i, client in enumerate(clients):
-        extra = ["--extractor-args", f"youtube:player_client={client}"] if client else []
+        if client == "relogin":
+            print("Panopto refused the saved session -- signing in again.")
+            base, client = _panopto_cookies(refresh=True), None
+        extra = base + (["--extractor-args", f"youtube:player_client={client}"] if client else [])
         if i:
             print(f"Retrying with YouTube player client: {client}")
         if title is None:
@@ -158,7 +189,7 @@ def _yt_dlp(url: str, workdir: Path, captions: str | None = None) -> Source:
             f.unlink()
         print("Downloading audio...")
         dl = subprocess.run(
-            [exe, "--no-playlist", "-f", "bestaudio/best", "-x", "--audio-format", "m4a",
+            [exe, "--no-playlist", "-f", fmt, "-x", "--audio-format", "m4a",
              *extra, "--progress", "--newline", "-o", str(out), url],
         )
         files = sorted(workdir.glob("download.*.m4a")) or sorted(workdir.glob("download.*"))
@@ -253,8 +284,9 @@ def _apple(url: str, workdir: Path) -> Source:
 
 # ---------- dispatch ----------
 
-def resolve(arg: str, workdir: Path, captions: str | None = None) -> Source:
-    """captions: language code or "auto" to take a YouTube video's own captions instead of transcribing."""
+def resolve(arg: str, workdir: Path, captions: str | None = None, cookies: str | None = None) -> Source:
+    """captions: language code or "auto" to take a YouTube video's own captions instead of transcribing.
+    cookies: a Netscape cookies file for yt-dlp (sites behind a login)."""
     if not re.match(r"^https?://", arg):
         return _local(Path(arg).expanduser())
     host = urllib.parse.urlparse(arg).netloc.lower()
@@ -266,4 +298,4 @@ def resolve(arg: str, workdir: Path, captions: str | None = None) -> Source:
     if path_ext in AUDIO_EXT:  # direct link to an audio file
         name = urllib.parse.unquote(Path(urllib.parse.urlparse(arg).path).stem)
         return Source(audio=_download(arg, workdir / "download", "Downloading"), title=name)
-    return _yt_dlp(arg, workdir, captions)  # YouTube and most podcast sites
+    return _yt_dlp(arg, workdir, captions, cookies)  # YouTube, Panopto and most podcast sites

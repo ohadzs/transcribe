@@ -15,6 +15,7 @@ dependencies = [
 
 [project.scripts]
 transcribe = "transcribe.cli:main"
+transcribe-worker = "transcribe.worker:main"
 
 [build-system]
 requires = ["hatchling"]
