@@ -3,7 +3,8 @@
 The queue lives on an always-on box; this machine (where the GPU is) polls it while awake. launchd keeps
 `transcribe-worker loop` running (RunAtLoad + KeepAlive: back after login, reboot or a crash): one cheap claim every
 POLL seconds, and when there is a job, transcribe it, report the result, claim again. A Mac that is asleep simply
-doesn't poll; jobs wait and start on wake. The first claim after the process starts says `restart`, so the queue puts
+doesn't poll; jobs wait and start on wake. While the queue has work the worker holds `caffeinate -i`, so a Mac on
+its own with the screen off stays up until the queue is empty (a closed lid still sleeps). The first claim after the process starts says `restart`, so the queue puts
 back a job this machine was cut off in the middle of (reboot, crash) and it starts over; the queue caps the retries.
 
 The queue is any command that speaks this protocol (JSON on stdin, JSON on stdout):
@@ -182,26 +183,46 @@ def run_job(job: dict) -> None:
             log(f"job {job['id']}: failed (exit {rc})")
 
 
+def _awake() -> subprocess.Popen | None:
+    """Keep the Mac from idle-sleeping (screen off is fine) for as long as the queue has work: one caffeinate for the
+    whole round, so it can't doze off in the gap between two jobs. -w ties it to this process (dies with a crash)."""
+    try:
+        return subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+    except OSError:
+        return None
+
+
 def _drain(restart: bool) -> bool:
-    """Claim and run jobs until the queue is empty. -> whether the queue answered at all."""
-    while True:
-        try:
-            job = queue("claim", {"worker": socket.gethostname(), "restart": restart, "on_ac": on_ac()},
-                        timeout=30)
-        except (RuntimeError, subprocess.TimeoutExpired) as e:  # offline / just woke up: next poll
-            log(f"claim: {e}")
-            return False
-        restart = False
-        if not job:
-            return True
-        try:
-            run_job(job)
-        except Exception as e:
-            log(f"job {job['id']}: worker error {e}")
+    """Claim and run jobs until the queue is empty, the Mac held awake meanwhile. -> whether the queue answered."""
+    hold = None
+    try:
+        while True:
             try:
-                queue("fail", {"id": job["id"], "error": f"worker error: {e}"})
-            except Exception:
-                pass
+                job = queue("claim", {"worker": socket.gethostname(), "restart": restart, "on_ac": on_ac()},
+                            timeout=30)
+            except (RuntimeError, subprocess.TimeoutExpired) as e:  # offline / just woke up: next poll
+                log(f"claim: {e}")
+                return False
+            restart = False
+            if not job:
+                return True
+            if hold is None:
+                hold = _awake()
+            _run_claimed(job)
+    finally:
+        if hold is not None:
+            hold.terminate()
+
+
+def _run_claimed(job: dict) -> None:
+    try:
+        run_job(job)
+    except Exception as e:
+        log(f"job {job['id']}: worker error {e}")
+        try:
+            queue("fail", {"id": job["id"], "error": f"worker error: {e}"})
+        except Exception:
+            pass
 
 
 def _locked(fn):
