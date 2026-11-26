@@ -8,13 +8,16 @@ back a job this machine was cut off in the middle of (reboot, crash) and it star
 
 The queue is any command that speaks this protocol (JSON on stdin, JSON on stdout):
 
-    $TRANSCRIBE_QUEUE claim       {"worker": "<host>", "restart"}  -> {"id", "link", "title"} or null
-    $TRANSCRIBE_QUEUE heartbeat   {"id"}                          (every few minutes while working)
+    $TRANSCRIBE_QUEUE claim       {"worker", "restart", "on_ac"}  -> {"id", "link", "title", "kind"} or null
+    $TRANSCRIBE_QUEUE heartbeat   {"id"}                          -> {"preempt": bool} (every 30 s / 5 min)
+    $TRANSCRIBE_QUEUE requeue     {"id", "reason"}                (stopped on purpose: not a failed attempt)
     $TRANSCRIBE_QUEUE done        {"id", "files", "drive_url", "title", "audio_seconds", "took_seconds"}
     $TRANSCRIBE_QUEUE fail        {"id", "error"}
 
 e.g. TRANSCRIBE_QUEUE="ssh my-server python3 queue.py" in ~/.config/transcribe/env (nothing private in this repo).
-Notifications, if any, are the queue's business.
+Notifications, if any, are the queue's business. Jobs are `manual` (someone asked: runs on battery too) or `auto`
+(background: the queue hands them out only when on_ac; they run under taskpolicy/nice at low priority, and stop and
+requeue the moment a manual job is waiting or the Mac goes on battery; skipped if the transcript is already in Drive).
 
     transcribe-worker              one round: drain the queue, exit
     transcribe-worker loop         poll forever (what launchd runs)
@@ -29,6 +32,7 @@ import json
 import os
 import plistlib
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -37,7 +41,7 @@ import threading
 import time
 from pathlib import Path
 
-from .cli import _load_env_file, _rclone
+from .cli import REMOTE, _load_env_file, _rclone, safe_name
 
 _load_env_file()
 
@@ -46,6 +50,7 @@ PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 LOG = Path.home() / "Library" / "Logs" / "transcribe-worker.log"
 LOCK = Path.home() / ".cache" / "transcribe-worker.lock"
 HEARTBEAT = 300
+PREEMPT_CHECK = 30   # auto jobs: how often to check for a manual job waiting / AC power
 POLL = 60
 
 
@@ -79,38 +84,92 @@ def drive_url(remote_path: str) -> str:
     return ""
 
 
-def _beat(job_id: int, stop: threading.Event) -> None:
-    while not stop.wait(HEARTBEAT):
+def on_ac() -> bool:
+    """On AC power? (pmset; anything unreadable counts as AC -- a desktop Mac has no battery line.)"""
+    try:
+        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return True
+    return "Battery Power" not in out
+
+
+def _drive_file(remote_path: str) -> dict | None:
+    rc = _rclone()
+    folder, _, name = remote_path.rpartition("/")
+    if not rc or not folder:
+        return None
+    r = subprocess.run([rc, "lsjson", "--files-only", folder], capture_output=True, text=True, timeout=120)
+    if r.returncode:
+        return None
+    return next((f for f in json.loads(r.stdout or "[]") if f.get("Name") == name and f.get("ID")), None)
+
+
+def drive_url(remote_path: str) -> str:
+    """'gdrive:Transcripts/x.txt' -> its Google Drive web link (by file id; sharing is not touched)."""
+    f = _drive_file(remote_path)
+    return f"https://drive.google.com/file/d/{f['ID']}/view" if f else ""
+
+
+def _watch(job: dict, p: subprocess.Popen, stop: threading.Event, why: list[str]) -> None:
+    """Heartbeat while working. An auto job is checked every PREEMPT_CHECK seconds: a manual job waiting, or the Mac
+    leaving AC power, stops it (whole process group) to be requeued."""
+    auto = job.get("kind") == "auto"
+    every = PREEMPT_CHECK if auto else HEARTBEAT
+    while not stop.wait(every):
         try:
-            queue("heartbeat", {"id": job_id})
+            res = queue("heartbeat", {"id": job["id"]}) or {}
         except Exception as e:  # a missed beat is harmless; the job is only re-handed out after hours
             log(f"heartbeat: {e}")
+            res = {}
+        reason = "a manual job came first" if res.get("preempt") else "on battery" if auto and not on_ac() else ""
+        if auto and reason:
+            why.append(reason)
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            return
 
 
 def run_job(job: dict) -> None:
     exe = Path(sys.executable).parent / "transcribe"
+    auto = job.get("kind") == "auto"
+    if auto and job.get("title"):  # already transcribed some other way: don't do it twice
+        name = safe_name(job["title"])
+        f = _drive_file(f"{REMOTE.rstrip('/')}/{name}.txt")
+        if f:
+            queue("done", {"id": job["id"], "title": job["title"], "files": [f"{REMOTE.rstrip('/')}/{name}.txt"],
+                           "drive_url": f"https://drive.google.com/file/d/{f['ID']}/view"})
+            log(f"job {job['id']}: already in Drive")
+            return
     with tempfile.TemporaryDirectory(prefix="transcribe-worker-") as tmp:
         report = Path(tmp) / "report.json"
         cmd = [str(exe), job["link"], "--report", str(report)]
         if job.get("title"):
             cmd += ["--title", job["title"]]
+        if auto:  # background work on a fanless Mac: low priority, throttling is fine
+            cmd = ["/usr/sbin/taskpolicy", "-c", "utility", "/usr/bin/nice", "-n", "10", *cmd]
         # caffeinate: don't idle-sleep in the middle of a job (a closed lid still sleeps; the job then resumes).
-        cmd = ["/usr/bin/caffeinate", "-i", *cmd] if Path("/usr/bin/caffeinate").exists() else cmd
-        log(f"job {job['id']}: {job.get('title') or ''} {job['link']}")
-        stop = threading.Event()
-        threading.Thread(target=_beat, args=(job["id"], stop), daemon=True).start()
+        cmd = ["/usr/bin/caffeinate", "-i", *cmd]
+        log(f"job {job['id']} ({job.get('kind', 'manual')}): {job.get('title') or ''} {job['link']}")
+        stop, why = threading.Event(), []
         tail: list[str] = []
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                             start_new_session=True)
+        threading.Thread(target=_watch, args=(job, p, stop, why), daemon=True).start()
         try:
-            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
             for line in p.stdout:
                 line = line.rstrip()
-                if line and "%|" not in line and "[download]" not in line:  # progress bars: not worth keeping
+                if line and "%|" not in line and "[download]" not in line and "[hlsnative]" not in line:
                     print(line, flush=True)
                     tail = (tail + [line])[-12:]
             rc = p.wait()
         finally:
             stop.set()
-        if rc == 0 and report.exists():
+        if why:
+            queue("requeue", {"id": job["id"], "reason": why[0]})
+            log(f"job {job['id']}: stopped and requeued ({why[0]})")
+        elif rc == 0 and report.exists():
             res = json.loads(report.read_text())
             files = res.get("files") or []
             url = drive_url(files[0]) if res.get("uploaded") and files else ""
@@ -127,7 +186,8 @@ def _drain(restart: bool) -> bool:
     """Claim and run jobs until the queue is empty. -> whether the queue answered at all."""
     while True:
         try:
-            job = queue("claim", {"worker": socket.gethostname(), "restart": restart}, timeout=30)
+            job = queue("claim", {"worker": socket.gethostname(), "restart": restart, "on_ac": on_ac()},
+                        timeout=30)
         except (RuntimeError, subprocess.TimeoutExpired) as e:  # offline / just woke up: next poll
             log(f"claim: {e}")
             return False
