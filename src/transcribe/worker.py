@@ -17,7 +17,8 @@ The queue is any command that speaks this protocol (JSON on stdin, JSON on stdou
 
 e.g. TRANSCRIBE_QUEUE="ssh my-server python3 queue.py" in ~/.config/transcribe/env (nothing private in this repo).
 Notifications, if any, are the queue's business. Jobs are `manual` (someone asked: runs on battery too) or `auto`
-(background: the queue hands them out only when on_ac; they run under taskpolicy/nice at low priority, and stop and
+(background: the queue hands them out only when on_ac -- sent as true only on AC, inside TRANSCRIBE_AUTO_HOURS
+(default 2-7) and COOLDOWN seconds (default 600) after the previous auto job; they run under taskpolicy/nice at low priority, and stop and
 requeue the moment a manual job is waiting or the Mac goes on battery; skipped if the transcript is already in Drive).
 
     transcribe-worker              one round: drain the queue, exit
@@ -53,6 +54,11 @@ LOCK = Path.home() / ".cache" / "transcribe-worker.lock"
 HEARTBEAT = 300
 PREEMPT_CHECK = 30   # auto jobs: how often to check for a manual job waiting / AC power
 POLL = 60
+# Auto jobs only in a night window (local time, "start-end" hours, may wrap midnight) and with a rest between two of
+# them, so a fanless Mac isn't held at full load for hours. Manual jobs ignore both.
+AUTO_HOURS = os.environ.get("TRANSCRIBE_AUTO_HOURS", "2-7")
+COOLDOWN = int(os.environ.get("TRANSCRIBE_AUTO_COOLDOWN", "600"))
+_last_auto = 0.0  # when the last auto job ended (monotonic-free wall clock; sleep counts as rest)
 
 
 def log(msg: str) -> None:
@@ -92,6 +98,24 @@ def on_ac() -> bool:
     except Exception:
         return True
     return "Battery Power" not in out
+
+
+def in_window(now: float | None = None) -> bool:
+    try:
+        a, b = (int(x) for x in AUTO_HOURS.split("-"))
+    except ValueError:
+        return True
+    h = time.localtime(now).tm_hour
+    return a <= h < b if a < b else h >= a or h < b
+
+
+def cooling() -> bool:
+    return time.time() - _last_auto < COOLDOWN
+
+
+def auto_ok() -> bool:
+    """May the queue hand out an auto job now? On AC, inside the night window, rested since the last one."""
+    return on_ac() and in_window() and not cooling()
 
 
 def _drive_file(remote_path: str) -> dict | None:
@@ -198,13 +222,17 @@ def _drain(restart: bool) -> bool:
     try:
         while True:
             try:
-                job = queue("claim", {"worker": socket.gethostname(), "restart": restart, "on_ac": on_ac()},
+                # on_ac here means "auto jobs allowed": the queue hands out auto work only when it's true.
+                job = queue("claim", {"worker": socket.gethostname(), "restart": restart, "on_ac": auto_ok()},
                             timeout=30)
             except (RuntimeError, subprocess.TimeoutExpired) as e:  # offline / just woke up: next poll
                 log(f"claim: {e}")
                 return False
             restart = False
             if not job:
+                if hold is not None and cooling() and in_window() and on_ac():
+                    time.sleep(POLL)  # resting between auto jobs: stay awake, manual jobs still get through
+                    continue
                 return True
             if hold is None:
                 hold = _awake()
@@ -215,6 +243,7 @@ def _drain(restart: bool) -> bool:
 
 
 def _run_claimed(job: dict) -> None:
+    global _last_auto
     try:
         run_job(job)
     except Exception as e:
@@ -223,6 +252,9 @@ def _run_claimed(job: dict) -> None:
             queue("fail", {"id": job["id"], "error": f"worker error: {e}"})
         except Exception:
             pass
+    finally:
+        if job.get("kind") == "auto":
+            _last_auto = time.time()
 
 
 def _locked(fn):
@@ -243,7 +275,11 @@ def loop() -> int:
         while True:
             if _drain(restart):
                 restart = False  # only once the queue has actually heard the restart
-            time.sleep(POLL)
+            # Wall-clock wait in short steps: after a wake (e.g. the scheduled one before the night window) the next
+            # claim goes out within seconds instead of finishing a sleep that paused with the Mac.
+            due = time.time() + POLL
+            while time.time() < due:
+                time.sleep(5)
     return _locked(run)
 
 
