@@ -58,6 +58,7 @@ POLL = 60
 # them, so a fanless Mac isn't held at full load for hours. Manual jobs ignore both.
 AUTO_HOURS = os.environ.get("TRANSCRIBE_AUTO_HOURS", "2-7")
 COOLDOWN = int(os.environ.get("TRANSCRIBE_AUTO_COOLDOWN", "600"))
+EVENING_FROM = int(os.environ.get("TRANSCRIBE_EVENING_FROM", "20"))  # on AC from this hour, stay awake until the window
 _last_auto = 0.0  # when the last auto job ended (monotonic-free wall clock; sleep counts as rest)
 
 
@@ -107,6 +108,17 @@ def in_window(now: float | None = None) -> bool:
         return True
     h = time.localtime(now).tm_hour
     return a <= h < b if a < b else h >= a or h < b
+
+
+def evening(now: float | None = None) -> bool:
+    """Between EVENING_FROM and the window start: a Mac left plugged in with the lid open shouldn't doze off before
+    the night window opens (no scheduled wake needed)."""
+    try:
+        start = int(AUTO_HOURS.split("-")[0])
+    except ValueError:
+        return False
+    h = time.localtime(now).tm_hour
+    return EVENING_FROM <= h or h < start if EVENING_FROM > start else EVENING_FROM <= h < start
 
 
 def cooling() -> bool:
@@ -272,7 +284,14 @@ def loop() -> int:
     def run():
         log("worker started")
         restart = True
+        hold = None
         while True:
+            want = on_ac() and evening()
+            if want and (hold is None or hold.poll() is not None):
+                hold = _awake()
+            elif not want and hold is not None:
+                hold.terminate()
+                hold = None
             if _drain(restart):
                 restart = False  # only once the queue has actually heard the restart
             # Wall-clock wait in short steps: after a wake (e.g. the scheduled one before the night window) the next
