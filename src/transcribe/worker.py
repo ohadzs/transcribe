@@ -59,6 +59,7 @@ POLL = 60
 AUTO_HOURS = os.environ.get("TRANSCRIBE_AUTO_HOURS", "2-7")
 COOLDOWN = int(os.environ.get("TRANSCRIBE_AUTO_COOLDOWN", "600"))
 EVENING_FROM = int(os.environ.get("TRANSCRIBE_EVENING_FROM", "20"))  # on AC from this hour, stay awake until the window
+AUTO = os.environ.get("TRANSCRIBE_AUTO", "1") not in ("0", "off", "no")  # off: this machine takes manual jobs only
 _last_auto = 0.0  # when the last auto job ended (monotonic-free wall clock; sleep counts as rest)
 
 
@@ -127,7 +128,7 @@ def cooling() -> bool:
 
 def auto_ok() -> bool:
     """May the queue hand out an auto job now? On AC, inside the night window, rested since the last one."""
-    return on_ac() and in_window() and not cooling()
+    return AUTO and on_ac() and in_window() and not cooling()
 
 
 def _drive_file(remote_path: str) -> dict | None:
@@ -286,7 +287,7 @@ def loop() -> int:
         restart = True
         hold = None
         while True:
-            want = on_ac() and evening()
+            want = AUTO and on_ac() and evening()
             if want and (hold is None or hold.poll() is not None):
                 hold = _awake()
             elif not want and hold is not None:
