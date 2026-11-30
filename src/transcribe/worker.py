@@ -10,7 +10,7 @@ back a job this machine was cut off in the middle of (reboot, crash) and it star
 The queue is any command that speaks this protocol (JSON on stdin, JSON on stdout):
 
     $TRANSCRIBE_QUEUE claim       {"worker", "restart", "on_ac"}  -> {"id", "link", "title", "kind"} or null
-    $TRANSCRIBE_QUEUE heartbeat   {"id"}                          -> {"preempt": bool} (every 30 s / 5 min)
+    $TRANSCRIBE_QUEUE heartbeat   {"id"}                          -> {"preempt": bool, "cancel": bool} (every 30 s)
     $TRANSCRIBE_QUEUE requeue     {"id", "reason"}                (stopped on purpose: not a failed attempt)
     $TRANSCRIBE_QUEUE done        {"id", "files", "drive_url", "title", "audio_seconds", "took_seconds"}
     $TRANSCRIBE_QUEUE fail        {"id", "error"}
@@ -51,8 +51,7 @@ LABEL = "local.transcribe-worker"
 PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 LOG = Path.home() / "Library" / "Logs" / "transcribe-worker.log"
 LOCK = Path.home() / ".cache" / "transcribe-worker.lock"
-HEARTBEAT = 300
-PREEMPT_CHECK = 30   # auto jobs: how often to check for a manual job waiting / AC power
+PREEMPT_CHECK = 30   # heartbeat: cancelled? (any job) / manual job waiting, AC power (auto jobs)
 POLL = 60
 # Auto jobs only in a night window (local time, "start-end" hours, may wrap midnight) and with a rest between two of
 # them, so a fanless Mac isn't held at full load for hours. Manual jobs ignore both.
@@ -149,18 +148,23 @@ def drive_url(remote_path: str) -> str:
 
 
 def _watch(job: dict, p: subprocess.Popen, stop: threading.Event, why: list[str]) -> None:
-    """Heartbeat while working. An auto job is checked every PREEMPT_CHECK seconds: a manual job waiting, or the Mac
-    leaving AC power, stops it (whole process group) to be requeued."""
+    """Heartbeat every PREEMPT_CHECK seconds while working. Any job the queue says was cancelled is stopped (whole
+    process group) and dropped. An auto job is also stopped to be requeued when a manual job is waiting or the Mac
+    leaves AC power."""
     auto = job.get("kind") == "auto"
-    every = PREEMPT_CHECK if auto else HEARTBEAT
-    while not stop.wait(every):
+    while not stop.wait(PREEMPT_CHECK):
         try:
             res = queue("heartbeat", {"id": job["id"]}) or {}
         except Exception as e:  # a missed beat is harmless; the job is only re-handed out after hours
             log(f"heartbeat: {e}")
             res = {}
-        reason = "a manual job came first" if res.get("preempt") else "on battery" if auto and not on_ac() else ""
-        if auto and reason:
+        if res.get("cancel"):
+            reason = "cancelled"
+        elif auto:
+            reason = "a manual job came first" if res.get("preempt") else "on battery" if not on_ac() else ""
+        else:
+            reason = ""
+        if reason:
             why.append(reason)
             try:
                 os.killpg(p.pid, signal.SIGTERM)
@@ -204,7 +208,9 @@ def run_job(job: dict) -> None:
             rc = p.wait()
         finally:
             stop.set()
-        if why:
+        if why and why[0] == "cancelled":  # the queue already marked it; nothing to report
+            log(f"job {job['id']}: cancelled, stopped")
+        elif why:
             queue("requeue", {"id": job["id"], "reason": why[0]})
             log(f"job {job['id']}: stopped and requeued ({why[0]})")
         elif rc == 0 and report.exists():
