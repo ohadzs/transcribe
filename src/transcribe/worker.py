@@ -9,14 +9,16 @@ back a job this machine was cut off in the middle of (reboot, crash) and it star
 
 The queue is any command that speaks this protocol (JSON on stdin, JSON on stdout):
 
-    $TRANSCRIBE_QUEUE claim       {"worker", "restart", "on_ac"}  -> {"id", "link", "title", "kind"} or null
+    $TRANSCRIBE_QUEUE claim       {"worker", "restart", "on_ac"}  -> {"id", "link", "title", "kind", "local"} or null
     $TRANSCRIBE_QUEUE heartbeat   {"id"}                          -> {"preempt": bool, "cancel": bool} (every 30 s)
     $TRANSCRIBE_QUEUE requeue     {"id", "reason"}                (stopped on purpose: not a failed attempt)
-    $TRANSCRIBE_QUEUE done        {"id", "files", "drive_url", "title", "audio_seconds", "took_seconds"}
+    $TRANSCRIBE_QUEUE done        {"id", "files", "drive_url", "title", "audio_seconds", "took_seconds",
+                                   "source", "note"}
     $TRANSCRIBE_QUEUE fail        {"id", "error"}
 
 e.g. TRANSCRIBE_QUEUE="ssh my-server python3 queue.py" in ~/.config/transcribe/env (nothing private in this repo).
-Notifications, if any, are the queue's business. Jobs are `manual` (someone asked: runs on battery too) or `auto`
+"local": true = skip Panopto's captions and transcribe here (`--no-captions`). "source" says where a Panopto text came
+from (panopto = its captions, local = transcribed), "note" why captions weren't used. Notifications, if any, are the queue's business. Jobs are `manual` (someone asked: runs on battery too) or `auto`
 (background: the queue hands them out only when on_ac -- sent as true only on AC, inside TRANSCRIBE_AUTO_HOURS
 (default 2-7) and COOLDOWN seconds (default 600) after the previous auto job; they run under taskpolicy/nice at low priority, and stop and
 requeue the moment a manual job is waiting or the Mac goes on battery; skipped if the transcript is already in Drive).
@@ -189,6 +191,8 @@ def run_job(job: dict) -> None:
         cmd = [str(exe), job["link"], "--report", str(report)]
         if job.get("title"):
             cmd += ["--title", job["title"]]
+        if job.get("local"):
+            cmd.append("--no-captions")
         if auto:  # background work on a fanless Mac: low priority, throttling is fine
             cmd = ["/usr/sbin/taskpolicy", "-c", "utility", "/usr/bin/nice", "-n", "10", *cmd]
         # caffeinate: don't idle-sleep in the middle of a job (a closed lid still sleeps; the job then resumes).
@@ -218,7 +222,8 @@ def run_job(job: dict) -> None:
             files = res.get("files") or []
             url = drive_url(files[0]) if res.get("uploaded") and files else ""
             queue("done", {"id": job["id"], "files": files, "drive_url": url, "title": res.get("title"),
-                           "audio_seconds": res.get("audio_seconds"), "took_seconds": res.get("took_seconds")})
+                           "audio_seconds": res.get("audio_seconds"), "took_seconds": res.get("took_seconds"),
+                           "source": res.get("source"), "note": res.get("note")})
             log(f"job {job['id']}: done {url or files}")
         else:
             err = "\n".join(l for l in tail if "Error" in l or "error" in l) or "\n".join(tail[-5:])

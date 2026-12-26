@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import os
 import re
 import shutil
@@ -71,7 +73,24 @@ def paragraphs(segs: list[engine.Segment], lang: str = "he") -> list[str]:
     return paras
 
 
-def write_outputs(segs: list[engine.Segment], title: str, out_dir: Path, lang: str = "he") -> tuple[Path, Path]:
+def stamped_paragraphs(segs: list[engine.Segment]) -> list[str]:
+    """Captions come as short back-to-back lines: join them into paragraphs, each opening with its start time."""
+    out, cur = [], []
+    for s in segs:
+        size = sum(len(x.text) for x in cur)
+        if cur and (s.speaker != cur[-1].speaker or s.start - cur[-1].end >= PARAGRAPH_GAP
+                    or size >= PARAGRAPH_CHARS and cur[-1].text.endswith((".", "?", "!")) or size >= 2 * PARAGRAPH_CHARS):
+            out.append(cur)
+            cur = []
+        cur.append(s)
+    if cur:
+        out.append(cur)
+    return [f"[{ts(p[0].start)}] " + " ".join(s.text for s in p) for p in out]
+
+
+def write_outputs(segs: list[engine.Segment], title: str, out_dir: Path, lang: str = "he",
+                  origin: str | None = None) -> tuple[Path, Path]:
+    """origin (Panopto recordings): "panopto" = its captions, "local" = transcribed here; stated on the first line."""
     out_dir.mkdir(parents=True, exist_ok=True)
     base = safe_name(title)
     txt, stamped = out_dir / f"{base}.txt", out_dir / f"{base} - timestamps.txt"
@@ -79,8 +98,12 @@ def write_outputs(segs: list[engine.Segment], title: str, out_dir: Path, lang: s
     while txt.exists() or stamped.exists():
         txt, stamped = out_dir / f"{base} ({n}).txt", out_dir / f"{base} ({n}) - timestamps.txt"
         n += 1
-    txt.write_text("\n\n".join(paragraphs(segs, lang)) + "\n", encoding="utf-8")
-    stamped.write_text("".join(f"[{ts(s.start)} - {ts(s.end)}] {speaker_tag(s, lang)}{s.text}\n" for s in segs), encoding="utf-8")
+    captions = origin == "panopto"
+    head = f"מקור: {origin}\n\n" if origin else ""
+    paras = stamped_paragraphs(segs) if captions else paragraphs(segs, lang)
+    tag = (lambda s: "") if captions else (lambda s: speaker_tag(s, lang))
+    txt.write_text(head + "\n\n".join(paras) + "\n", encoding="utf-8")
+    stamped.write_text(head + "".join(f"[{ts(s.start)} - {ts(s.end)}] {tag(s)}{s.text}\n" for s in segs), encoding="utf-8")
     return txt, stamped
 
 
@@ -113,6 +136,19 @@ def upload(files: tuple[Path, Path], remote: str) -> list[str] | None:
             return None
         done.append(dest)
     return done
+
+
+def _one_at_a_time(held: contextlib.ExitStack) -> None:
+    """Only one local transcription on this machine: each takes ~8 GB, and a few together freeze a 16 GB Mac.
+    The lock is let go when `held` closes (or the process dies)."""
+    path = Path.home() / ".cache" / "transcribe-local.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = held.enter_context(open(path, "w"))
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Another transcription is running on this machine -- waiting for it to finish...", flush=True)
+        fcntl.flock(f, fcntl.LOCK_EX)
 
 
 def _with_speakers(audio: str, eng: str, model: str, lang: str, num_speakers: int | None) -> list[engine.Segment]:
@@ -151,6 +187,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--captions", action="store_true",
                    help="YouTube: take the video's own captions (manual, else auto-generated) instead of "
                         "transcribing -- seconds instead of minutes, but no speaker labels")
+    p.add_argument("--no-captions", action="store_true",
+                   help="Panopto: transcribe here even when the recording has captions (by default they are used, "
+                        "and it is transcribed only when they are missing, empty or cut off)")
     p.add_argument("--num-speakers", type=int, metavar="N", help="how many speakers there are, if known")
     p.add_argument("--cookies", metavar="FILE", help="Netscape cookies file for yt-dlp (a site behind a login)")
     p.add_argument("--report", type=Path, metavar="FILE",
@@ -164,15 +203,17 @@ def main(argv: list[str] | None = None) -> int:
     eng, model, m = engine.choose(quality)
     print(f"Machine: {m['cpu']}, {m['ram_gb']:.0f} GB RAM -> engine {eng}")
 
-    with tempfile.TemporaryDirectory(prefix="transcribe-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="transcribe-") as tmp, contextlib.ExitStack() as held:
         try:
-            src = sources.resolve(a.source, Path(tmp), a.lang.lower() if a.captions else None, a.cookies)
+            src = sources.resolve(a.source, Path(tmp), a.lang.lower() if a.captions else None, a.cookies,
+                                  not a.no_captions)
         except sources.SourceError as e:
             print(f"\nError: {e}", file=sys.stderr)
             return 2
         if src.segments:  # the video's captions: nothing to transcribe
-            segs, lang, dur, took = src.segments, src.lang, 0.0, 0.0
+            segs, lang, dur, took = src.segments, src.lang, src.duration, 0.0
         else:
+            _one_at_a_time(held)
             lang = a.lang.lower()
             if lang == "auto":
                 lang = engine.detect_language(str(src.audio), eng)
@@ -191,13 +232,14 @@ def main(argv: list[str] | None = None) -> int:
     if not segs:
         print("No speech was recognized.", file=sys.stderr)
         return 1
-    txt, stamped = write_outputs(segs, a.title or src.title, a.out or DEFAULT_OUT, lang)
+    txt, stamped = write_outputs(segs, a.title or src.title, a.out or DEFAULT_OUT, lang, src.origin)
     speed = f" ({dur / took:.1f}x real time)" if took and dur else ""
     where = None if a.local or a.out else upload((txt, stamped), REMOTE)
     if a.report:
         import json
         a.report.write_text(json.dumps({"title": a.title or src.title, "lang": lang, "audio_seconds": round(dur),
                                         "took_seconds": round(took), "uploaded": bool(where),
+                                        "source": src.origin, "note": src.note,
                                         "files": [str(x) for x in (where or (txt, stamped))]}, ensure_ascii=False))
     print(f"\nDone in {ts(took)}{speed}.")
     print("".join(f"  {x}\n" for x in (where or (txt, stamped))), end="")

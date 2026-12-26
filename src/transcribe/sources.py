@@ -33,6 +33,9 @@ class Source:
     title: str
     segments: list[Segment] | None = None  # set when the text came from the video's captions
     lang: str | None = None
+    duration: float = 0.0        # of the recording, when the text came from captions
+    origin: str | None = None    # Panopto links only: "panopto" (its captions) or "local" (transcribed here)
+    note: str | None = None      # why Panopto's captions were not used
 
 
 def _get(url: str) -> bytes:
@@ -135,6 +138,67 @@ def _is_panopto(url: str) -> bool:
     return "panopto." in u.netloc.lower() and re.search(r"/(Viewer|Embed)\.aspx$", u.path, re.I) is not None
 
 
+CAPTIONS_MAX_MISSING = 600   # captions ending this long (seconds) before the recording does are cut off
+_SRT_TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d{3}) --> (\d+):(\d\d):(\d\d)[,.](\d{3})")
+_CUE_NAME = re.compile(r"([^:\n]{1,60}):(?: |$)")
+
+
+def parse_srt(text: str) -> list[Segment]:
+    """Panopto's captions. Every cue starts with the speaker's account name ("Dana Levi: ..."): the name is dropped,
+    and only a change of speaker is kept (Segment.speaker), as a paragraph break."""
+    cues = []
+    for block in re.split(r"\n\s*\n", text.lstrip("\ufeff").replace("\r\n", "\n")):
+        m = _SRT_TIME.search(block)
+        if not m:
+            continue
+        h1, m1, s1, f1, h2, m2, s2, f2 = map(int, m.groups())
+        body = " ".join(block[m.end():].split())
+        body = re.sub(r"^\W*auto-?generated transcript\w*\W*", "", body, flags=re.I)
+        if body:
+            cues.append((h1 * 3600 + m1 * 60 + s1 + f1 / 1000, h2 * 3600 + m2 * 60 + s2 + f2 / 1000, body))
+    names = [_CUE_NAME.match(c[2]) for c in cues]
+    named = bool(cues) and sum(1 for n in names if n) >= 0.9 * len(cues)  # else a colon is just part of the speech
+    ids: dict[str, int] = {}
+    segs = []
+    for (start, end, body), n in zip(cues, names):
+        who = None
+        if named and n:
+            who = ids.setdefault(n[1], len(ids) + 1)
+            body = body[n.end():].strip()
+        if body:
+            segs.append(Segment(start, end, body, who))
+    return segs
+
+
+def captions_problem(segs: list[Segment], duration: float) -> str | None:
+    """None when usable. A late start is fine: the recording often starts before the class does."""
+    if not segs:
+        return "Panopto's captions file is empty"
+    missing = duration - max(s.end for s in segs)
+    if missing > CAPTIONS_MAX_MISSING:
+        return f"Panopto's captions stop {round(missing / 60)} minutes before the end of the recording"
+    return None
+
+
+def _panopto_captions(exe: str, extra: list[str], url: str, info: dict, workdir: Path) -> tuple[list[Segment], str | None]:
+    """(segments, None), or ([], why there are no usable captions). The language Panopto states is ignored: it says
+    en-US for Hebrew too."""
+    if not info.get("subtitles"):
+        return [], "Panopto has no captions for this recording"
+    for _ in range(2):
+        r = subprocess.run([exe, "--no-playlist", "--skip-download", "--write-subs", "--sub-langs", "all",
+                            "--sub-format", "srt/best", *extra, "-o", str(workdir / "subs.%(ext)s"), url],
+                           capture_output=True, text=True)
+        files = sorted(workdir.glob("subs*.srt"))
+        if r.returncode == 0 and files:
+            break
+    else:
+        return [], "Panopto's captions could not be downloaded"
+    segs = max((parse_srt(f.read_text(encoding="utf-8", errors="replace")) for f in files), key=len)
+    why = captions_problem(segs, float(info.get("duration") or 0))
+    return ([], why) if why else (segs, None)
+
+
 def _panopto_cookies(refresh: bool = False) -> list[str]:
     """Panopto recordings sit behind the institution's login. yt-dlp takes the session as a cookies file:
     TRANSCRIBE_PANOPTO_COOKIES (Netscape format). TRANSCRIBE_PANOPTO_LOGIN is an optional command that
@@ -151,7 +215,8 @@ def _panopto_cookies(refresh: bool = False) -> list[str]:
     return ["--cookies", str(f)] if f.exists() else []
 
 
-def _yt_dlp(url: str, workdir: Path, captions: str | None = None, cookies: str | None = None) -> Source:
+def _yt_dlp(url: str, workdir: Path, captions: str | None = None, cookies: str | None = None,
+            panopto_captions: bool = True) -> Source:
     # Prefer the yt-dlp bundled with this tool (kept current with it) over a system one.
     bundled = Path(sys.executable).parent / "yt-dlp"
     exe = str(bundled) if bundled.exists() else (shutil.which("yt-dlp") or "yt-dlp")
@@ -163,7 +228,7 @@ def _yt_dlp(url: str, workdir: Path, captions: str | None = None, cookies: str |
     # Panopto serves only video+audio streams; the smallest one has the same audio.
     fmt = "bestaudio/worst" if panopto else "bestaudio/best"
     out = workdir / "download.%(ext)s"
-    title, last_err = None, ""
+    title, last_err, note = None, "", None
     for i, client in enumerate(clients):
         if client == "relogin":
             print("Panopto refused the saved session -- signing in again.")
@@ -173,7 +238,8 @@ def _yt_dlp(url: str, workdir: Path, captions: str | None = None, cookies: str |
             print(f"Retrying with YouTube player client: {client}")
         if title is None:
             info = subprocess.run(
-                [exe, "--no-playlist", "--dump-single-json", *extra, url],
+                # yt-dlp lists Panopto's captions only when asked for subtitles; nothing is downloaded here.
+                [exe, "--no-playlist", "--dump-single-json", *(["--write-subs"] if panopto else []), *extra, url],
                 capture_output=True, text=True,
             )
             if info.returncode != 0:
@@ -185,6 +251,15 @@ def _yt_dlp(url: str, workdir: Path, captions: str | None = None, cookies: str |
                 got = _captions(exe, extra, url, meta, captions, workdir)
                 if got:
                     return Source(audio=None, title=title, segments=got[0], lang=got[1])
+            if panopto and panopto_captions:
+                segs, note = _panopto_captions(exe, extra, url, meta, workdir)
+                if segs:
+                    print("Using Panopto's captions.")
+                    hebrew = sum(len(re.findall(r"[א-ת]", s.text)) for s in segs)
+                    latin = sum(len(re.findall(r"[A-Za-z]", s.text)) for s in segs)
+                    return Source(audio=None, title=title, segments=segs, lang="he" if hebrew > latin else "en",
+                                  duration=float(meta.get("duration") or 0), origin="panopto")
+                print(f"{note} -- transcribing instead.")
         for f in workdir.glob("download.*"):  # leftovers from a failed attempt
             f.unlink()
         print("Downloading audio...")
@@ -194,7 +269,7 @@ def _yt_dlp(url: str, workdir: Path, captions: str | None = None, cookies: str |
         )
         files = sorted(workdir.glob("download.*.m4a")) or sorted(workdir.glob("download.*"))
         if dl.returncode == 0 and files:
-            return Source(audio=files[0], title=title)
+            return Source(audio=files[0], title=title, origin="local" if panopto else None, note=note)
         last_err = "Download failed (see the yt-dlp messages above)."
     if title is None:
         raise SourceError(f"Could not read this link:\n{last_err}")
@@ -284,9 +359,11 @@ def _apple(url: str, workdir: Path) -> Source:
 
 # ---------- dispatch ----------
 
-def resolve(arg: str, workdir: Path, captions: str | None = None, cookies: str | None = None) -> Source:
+def resolve(arg: str, workdir: Path, captions: str | None = None, cookies: str | None = None,
+            panopto_captions: bool = True) -> Source:
     """captions: language code or "auto" to take a YouTube video's own captions instead of transcribing.
-    cookies: a Netscape cookies file for yt-dlp (sites behind a login)."""
+    cookies: a Netscape cookies file for yt-dlp (sites behind a login).
+    panopto_captions: take a Panopto recording's own captions when it has usable ones; False always gets the audio."""
     if not re.match(r"^https?://", arg):
         return _local(Path(arg).expanduser())
     host = urllib.parse.urlparse(arg).netloc.lower()
@@ -298,4 +375,4 @@ def resolve(arg: str, workdir: Path, captions: str | None = None, cookies: str |
     if path_ext in AUDIO_EXT:  # direct link to an audio file
         name = urllib.parse.unquote(Path(urllib.parse.urlparse(arg).path).stem)
         return Source(audio=_download(arg, workdir / "download", "Downloading"), title=name)
-    return _yt_dlp(arg, workdir, captions, cookies)  # YouTube, Panopto and most podcast sites
+    return _yt_dlp(arg, workdir, captions, cookies, panopto_captions)  # YouTube, Panopto and most podcast sites
